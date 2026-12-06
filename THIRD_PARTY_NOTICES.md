@@ -18,7 +18,7 @@ distributing the built executable under other licenses).
 ## Not included, used at runtime
 
 - [HWiNFO](https://www.hwinfo.com/) (proprietary, by Martin Malik / REALiX). Only its Shared Memory interface is read.
-- [RemoteHWInfo](https://github.com/Demion/remotehwinfo) by Demion. Check its repository for its license.
+- [RemoteHWInfo](https://github.com/pol4rfuchs/remotehwinfo) (our maintained build; original project by Demion: https://github.com/Demion/remotehwinfo). Check its repository for its license.
 - [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) (`adb.exe`).
 
 ## Artwork
