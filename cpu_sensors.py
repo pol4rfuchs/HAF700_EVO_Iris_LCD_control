@@ -9,14 +9,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from tempfile import TemporaryDirectory, gettempdir
 from datetime import datetime
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
-HELPER_DLL = APP_DIR / "sensor_helper" / "bin" / "Release" / "net8.0" / "HafCpuSensors.dll"
-ELEVATED_PROBE_SCRIPT = APP_DIR / "sensor_helper" / "run_elevated_probe.ps1"
-ELEVATED_STREAM_SCRIPT = APP_DIR / "sensor_helper" / "run_elevated_stream.ps1"
 
 
 def select_load_weighted_frequency(snapshot: dict) -> int:
@@ -73,167 +69,11 @@ def select_memory_load(snapshot: dict) -> int:
     return _select_bounded(snapshot, "memory_load_percent", "Memory load", 0, 100)
 
 
+def select_case_fan_1_rpm(snapshot: dict) -> int:
+    """Case fan 1 (LCD mode 9): whichever HWiNFO sensor hwinfo_mapping.json maps to key "9"."""
+    return _select_bounded(snapshot, "case_fan_1_rpm", "Case fan 1", 0, 10000)
+
+
 def select_cpu_fan_rpm(snapshot: dict) -> int:
     """Return the explicitly selected or sole-active non-GPU fan speed."""
     return _select_bounded(snapshot, "cpu_fan_rpm", "CPU fan", 0, 10000)
-
-
-def summarize_snapshot(snapshot: dict) -> dict[str, object]:
-    sensors = snapshot.get("sensors", [])
-
-    def find(identifier: str):
-        return next((sensor for sensor in sensors if sensor.get("sensor_identifier") == identifier), None)
-
-    clocks = []
-    for sensor in sensors:
-        identifier = str(sensor.get("sensor_identifier", ""))
-        if sensor.get("sensor_type") != "Clock" or sensor.get("value") is None:
-            continue
-        try:
-            clock_index = int(identifier.rsplit("/", 1)[-1])
-        except ValueError:
-            continue
-        if identifier.startswith("/intelcpu/0/clock/") and clock_index >= 1:
-            clocks.append(sensor)
-    average_clock = (
-        sum(float(sensor["value"]) for sensor in clocks) / len(clocks) if clocks else None
-    )
-    return {
-        "timestamp": snapshot.get("timestamp"),
-        "is_elevated": bool(snapshot.get("is_elevated")),
-        "sensor_count": int(snapshot.get("sensor_count", len(sensors))),
-        "hardware_name": sensors[0].get("hardware_name") if sensors else None,
-        "cpu_total": find("/intelcpu/0/load/0"),
-        "cpu_package_temperature": find("/intelcpu/0/temperature/26"),
-        "core_average_temperature": find("/intelcpu/0/temperature/1"),
-        "live_clock_count": len(clocks),
-        "arithmetic_mean_clock_mhz": average_clock,
-    }
-
-
-def read_once(timeout_seconds: float = 15.0) -> tuple[dict, dict[str, object]]:
-    if not HELPER_DLL.exists():
-        raise RuntimeError(f"CPU sensor helper is not built: {HELPER_DLL}")
-    result = subprocess.run(
-        ["dotnet", str(HELPER_DLL), "--once"],
-        capture_output=True,
-        text=True,
-        timeout=timeout_seconds,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or f"sensor helper exited {result.returncode}")
-    lines = [line for line in result.stdout.splitlines() if line.strip()]
-    if not lines:
-        raise RuntimeError("sensor helper returned no JSON snapshot")
-    snapshot = json.loads(lines[-1])
-    return snapshot, summarize_snapshot(snapshot)
-
-
-def read_once_elevated(timeout_seconds: float = 90.0) -> tuple[dict, dict[str, object]]:
-    """Request UAC only for the helper and read its temporary snapshot."""
-    if not HELPER_DLL.exists():
-        raise RuntimeError(f"CPU sensor helper is not built: {HELPER_DLL}")
-    if not ELEVATED_PROBE_SCRIPT.exists():
-        raise RuntimeError(f"elevated probe launcher is missing: {ELEVATED_PROBE_SCRIPT}")
-    with TemporaryDirectory(prefix="haf_iris_probe_") as directory:
-        snapshot = _run_elevated_probe(Path(directory) / "snapshot.jsonl", timeout_seconds)
-    return snapshot, summarize_snapshot(snapshot)
-
-
-def _run_elevated_probe(output: Path, timeout_seconds: float) -> dict:
-    result = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(ELEVATED_PROBE_SCRIPT),
-            "-HelperDll",
-            str(HELPER_DLL),
-            "-OutputPath",
-            str(output),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=timeout_seconds,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip()
-        if result.returncode == 1223 or "canceled" in detail.lower():
-            raise RuntimeError("UAC elevation was canceled")
-        raise RuntimeError(detail or f"elevated sensor helper exited {result.returncode}")
-    if not output.exists():
-        raise RuntimeError("elevated helper completed without creating a sensor snapshot")
-    lines = [line for line in output.read_text(encoding="utf-8").splitlines() if line.strip()]
-    if not lines:
-        raise RuntimeError(f"elevated helper created an empty snapshot: {output}")
-    snapshot = json.loads(lines[-1])
-    if not snapshot.get("is_elevated"):
-        raise RuntimeError("helper completed but did not obtain a genuinely elevated token")
-    return snapshot
-
-
-class ElevatedFrequencyStream:
-    """One persistent elevated LHM process with file-backed compact snapshots."""
-
-    def __init__(self) -> None:
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        scratch = Path(gettempdir()) / f"haf_iris_live_{os.getpid()}_{stamp}"
-        self.output_path = scratch.with_suffix(".json")
-        self.stop_path = scratch.with_suffix(".stop")
-        self.process: subprocess.Popen[str] | None = None
-        self._last_snapshot = ""
-
-    def start(self) -> None:
-        if not HELPER_DLL.exists():
-            raise RuntimeError(f"CPU sensor helper is not built: {HELPER_DLL}")
-        if not ELEVATED_STREAM_SCRIPT.exists():
-            raise RuntimeError(f"elevated stream launcher is missing: {ELEVATED_STREAM_SCRIPT}")
-        self.stop_path.unlink(missing_ok=True)
-        self.process = subprocess.Popen(
-            [
-                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                str(ELEVATED_STREAM_SCRIPT), "-HelperDll", str(HELPER_DLL),
-                "-OutputPath", str(self.output_path), "-StopFile", str(self.stop_path),
-                "-OwnerPid", str(os.getpid()),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-
-    def read_new(self) -> list[dict]:
-        if self.process is None:
-            raise RuntimeError("LHM frequency stream has not been started")
-        if self.process.poll() is not None:
-            _stdout, stderr = self.process.communicate()
-            raise RuntimeError(stderr.strip() or f"elevated helper exited {self.process.returncode}")
-        try:
-            text = self.output_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return []
-        if text == self._last_snapshot:
-            return []
-        snapshot = json.loads(text)
-        self._last_snapshot = text
-        return [snapshot]
-
-    def stop(self, timeout_seconds: float = 0.0) -> None:
-        self.stop_path.touch(exist_ok=True)
-        if self.process is not None and timeout_seconds > 0:
-            try:
-                self.process.wait(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                # Do not force-kill an elevated helper from the normal GUI. It will
-                # observe the sentinel after its current two-second cycle.
-                pass
-            if self.process.poll() is not None:
-                self.output_path.unlink(missing_ok=True)
-                self.output_path.with_suffix(".pending").unlink(missing_ok=True)
-                self.stop_path.unlink(missing_ok=True)

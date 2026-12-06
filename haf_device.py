@@ -18,9 +18,9 @@ from pathlib import Path
 
 from adb_shell import has_forward
 from haf_protocol import EXPECTED_ACK, build_provisional_metric_frame
-from log_housekeeping import expire_logs
 
 TARGET_SERIAL = "1234567890ABCDEF"
+ADB_PATH_OVERRIDE = ""   # filled from settings by the GUI; empty = PATH, then C:\platform-tools
 LOCAL_PORT = 18888
 DEVICE_PORT = 9900
 LCD_VALUE_RESOURCE = "com.magic.box:id/base_view_layout_ghzValue"
@@ -29,6 +29,9 @@ STOCK_ACTIVITY = "com.magic.box/.ui.SplashActivity"
 SHUTDOWN_WAIT_SECONDS = 35.0
 WAKE_STABILIZATION_SECONDS = 3.0
 STARTUP_WAIT_SECONDS = 30.0
+# Upstream v0.0.4 (MPL-2.0): the stock ring angle slows down during long live sessions.
+# A mode-5 bitmap gauge frame clears the shared dial angle, so rotating modes get one in front
+# of the intended frame on the first update and then every 10 minutes (same write, minimal flicker).
 RING_RESET_INTERVAL_SECONDS = 600.0
 RING_RESET_FRAME = build_provisional_metric_frame(5, 25, persist=False)
 USAGE_GAUGE_MODES = (5, 6, 7)
@@ -62,7 +65,6 @@ class EventLog:
         path: Path,
         listener=None,
         *,
-        enabled: bool = True,
         max_bytes: int = 5 * 1024 * 1024,
         backup_count: int = 2,
     ) -> None:
@@ -71,29 +73,19 @@ class EventLog:
         self.max_bytes = max_bytes
         self.backup_count = backup_count
         self._write_lock = threading.Lock()
-        self._enabled = enabled
-
-    def set_enabled(self, enabled: bool) -> None:
-        with self._write_lock:
-            self._enabled = enabled
-
-    def expire(self) -> float:
-        with self._write_lock:
-            return expire_logs(self.path.parent)
+        path.parent.mkdir(parents=True, exist_ok=True)
 
     def write(self, event: str, **details: object) -> None:
         record = {"timestamp": timestamp(), "event": event, **details}
+        line = json.dumps(record, sort_keys=True) + "\n"
         # Sensor and transport threads share this logger. Rotate under the same
         # lock used for writing so no JSON record is split or lost between files.
         with self._write_lock:
-            if self._enabled:
-                line = json.dumps(record, sort_keys=True) + "\n"
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                current_size = self.path.stat().st_size if self.path.exists() else 0
-                if current_size and current_size + len(line.encode("utf-8")) > self.max_bytes:
-                    self._rotate()
-                with self.path.open("a", encoding="utf-8") as stream:
-                    stream.write(line)
+            current_size = self.path.stat().st_size if self.path.exists() else 0
+            if current_size and current_size + len(line.encode("utf-8")) > self.max_bytes:
+                self._rotate()
+            with self.path.open("a", encoding="utf-8") as stream:
+                stream.write(line)
         if self.listener is not None:
             try:
                 self.listener(record)
@@ -180,12 +172,20 @@ class HafDevice:
 
     @staticmethod
     def _adb() -> str:
+        if ADB_PATH_OVERRIDE:   # set from the panel's preferences
+            if Path(ADB_PATH_OVERRIDE).exists():
+                return ADB_PATH_OVERRIDE
+            raise RuntimeError(f"adb.exe from preferences was not found: {ADB_PATH_OVERRIDE}")
         executable = shutil.which("adb")
         if executable is None:
-            raise RuntimeError("adb.exe was not found on PATH")
+            # Fixed fallback so PATH does not have to be changed system-wide.
+            fallback = Path(r"C:\platform-tools\adb.exe")
+            if fallback.exists():
+                return str(fallback)
+            raise RuntimeError("adb.exe was not found on PATH or in C:\\platform-tools")
         return executable
 
-    def _run_adb(self, *arguments: str, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+    def _run_adb(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         command = [self._adb(), "-s", TARGET_SERIAL, *arguments]
         # The normal GUI is launched with pythonw. Hide ADB's console window as
         # well so multi-step ON/OFF operations do not flash several shells.
@@ -193,7 +193,7 @@ class HafDevice:
             command,
             capture_output=True,
             text=True,
-            timeout=timeout,
+            timeout=10,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -218,7 +218,20 @@ class HafDevice:
             device_port=DEVICE_PORT,
         )
 
+    def sync_clock(self) -> str:
+        """Set the Iris system clock to this PC's local time (it has no reliable clock of its own)."""
+        stamp = datetime.now().strftime("%Y%m%d.%H%M%S")
+        result = self._run_adb("shell", f"date -s {stamp}")
+        self.log.write(
+            "clock_sync", serial=TARGET_SERIAL, set_to=stamp,
+            returncode=result.returncode, device_says=result.stdout.strip(), stderr=result.stderr.strip(),
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or "setting the Iris clock failed")
+        return result.stdout.strip()
+
     def forwarding_active(self) -> bool:
+        """True while the ADB server still lists our forward (it vanishes when the Iris is unplugged)."""
         return has_forward(TARGET_SERIAL, LOCAL_PORT, DEVICE_PORT)
 
     def disconnect(self, *, forward_gone: bool = False) -> None:
@@ -229,7 +242,7 @@ class HafDevice:
         if forward_gone:
             self.log.write("disconnected", serial=TARGET_SERIAL, returncode=0, forward_absent=True)
             return
-        result = self._run_adb("forward", "--remove", f"tcp:{LOCAL_PORT}", timeout=2.0)
+        result = self._run_adb("forward", "--remove", f"tcp:{LOCAL_PORT}")
         stderr = result.stderr.strip()
         forward_absent = stderr.endswith(f"listener 'tcp:{LOCAL_PORT}' not found")
         self.log.write(
@@ -280,26 +293,17 @@ class HafDevice:
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or f"Android keyevent {keycode} failed")
 
-    def read_power_state(self) -> tuple[str, int | None, bool]:
-        """Read Android wakefulness and the reported backlight level together."""
+    def read_wakefulness(self) -> str:
+        """Return Android's current Awake/Asleep state for GUI gating."""
         result = self._run_adb("shell", "dumpsys", "power")
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or "Could not read Android power state")
-        fields = dict(line.strip().split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-        wakefulness = fields.get("mWakefulness")
-        if not wakefulness:
-            raise RuntimeError("Android power state did not contain mWakefulness")
-        raw_backlight = fields.get("mActualBacklight", "").strip()
-        backlight = int(raw_backlight) if raw_backlight.isdecimal() else None
-        blanked = fields.get("mScreenBrightnessOverrideFromWindowManager", "").strip() == "0"
-        self.log.write(
-            "lcd_power_state_read", serial=TARGET_SERIAL, wakefulness=wakefulness,
-            backlight=backlight, window_blanked=blanked,
-        )
-        return wakefulness, backlight, blanked
-
-    def read_wakefulness(self) -> str:
-        return self.read_power_state()[0]
+        for line in result.stdout.splitlines():
+            if "mWakefulness=" in line:
+                wakefulness = line.split("mWakefulness=", 1)[1].strip()
+                self.log.write("lcd_power_state_read", serial=TARGET_SERIAL, wakefulness=wakefulness)
+                return wakefulness
+        raise RuntimeError("Android power state did not contain mWakefulness")
 
     def _stock_process_running(self) -> bool:
         result = self._run_adb("shell", "pidof", STOCK_PACKAGE)
@@ -408,7 +412,7 @@ class HafDevice:
         self.log.write("lcd_ui_read", **state, evidence_level="android_view_tree")
         return state
 
-    def send(self, frame: bytes, *, expect_ack: bool) -> bytes:
+    def send(self, frame: bytes, *, expect_ack: bool, ack: bytes = EXPECTED_ACK) -> bytes:
         if not self.connected:
             raise RuntimeError("Connect to the HAF device first")
         self.log.write(
@@ -442,8 +446,8 @@ class HafDevice:
             frame_hex=frame.hex().upper(),
             expect_ack=expect_ack,
             ack_hex=acknowledgement.hex().upper(),
-            ack_matches=(acknowledgement == EXPECTED_ACK) if expect_ack else None,
+            ack_matches=(acknowledgement == ack) if expect_ack else None,
         )
-        if expect_ack and acknowledgement != EXPECTED_ACK:
+        if expect_ack and acknowledgement != ack:
             raise RuntimeError(f"Unexpected acknowledgement: {acknowledgement.hex().upper() or '<empty>'}")
         return acknowledgement

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 CPU_FREQUENCY = "CPU frequency"
@@ -18,6 +18,7 @@ CPU_USAGE = "CPU usage"
 GPU_USAGE = "GPU usage"
 RAM_USAGE = "RAM usage"
 CPU_FAN = "CPU fan"
+CASE_FAN_1 = "Case fan 1"
 LIVE_MODES = (
     CPU_FREQUENCY,
     GPU_FREQUENCY,
@@ -27,7 +28,13 @@ LIVE_MODES = (
     GPU_USAGE,
     RAM_USAGE,
     CPU_FAN,
+    CASE_FAN_1,
 )
+CLOCK = "Clock"
+LOGO = "Logo"
+# Displays without a sensor value; opt-in via the display-order slots.
+CLOCK_24H = "Clock 24h"
+ALL_DISPLAY_MODES = LIVE_MODES + (CLOCK, LOGO, CLOCK_24H)
 # Historical internal alias retained so older local imports do not break.
 LIVE_CPU_MODES = LIVE_MODES
 
@@ -47,7 +54,57 @@ class AppSettings:
     auto_connect: bool = False
     auto_start_lhm: bool = False
     start_with_windows: bool = False
-    diagnostic_logging: bool = False
+    theme: str = "auto"   # "auto" (follow Windows), "dark" or "light"
+    # LCD colors per mode number ("1".."9"): {"text": "AARRGGBB", "bg": "AARRGGBB"}; missing = white on black
+    colors: dict = field(default_factory=dict)
+    orientation: int = 1   # LCD rotation: 1=0 deg, 2=90, 3=180, 4=270 (command 0x10)
+    logo_text: str = "MAKE IT YOURS."   # text inside the Logo display (Iris mode 18), ASCII, max 40
+    # Ring range per mode ("1".."9"): {"lower": int, "upper": int}; missing = stock value from haf_protocol
+    ring_ranges: dict = field(default_factory=dict)
+    sync_clock: bool = True            # set the Iris clock to PC time on every connect
+    adb_path: str = ""                 # empty = adb on PATH, else C:\platform-tools\adb.exe
+    hwinfo_url: str = ""               # empty = source_url from hwinfo_mapping.json
+
+    @staticmethod
+    def _clean_ring_ranges(raw) -> dict:
+        """Keep only integer pairs with 0 <= lower <= upper <= 65535 for modes 1-9."""
+        clean: dict = {}
+        if not isinstance(raw, dict):
+            return clean
+        for mode, pair in raw.items():
+            if str(mode) not in {str(n) for n in range(1, 10)} or not isinstance(pair, dict):
+                continue
+            try:
+                lower, upper = int(pair["lower"]), int(pair["upper"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 <= lower <= upper <= 0xFFFF:
+                clean[str(mode)] = {"lower": lower, "upper": upper}
+        return clean
+
+    @staticmethod
+    def _clean_logo_text(raw) -> str:
+        """Printable ASCII only (the frame text encoding is unverified beyond that), max 40 bytes."""
+        text = "".join(ch for ch in str(raw) if 32 <= ord(ch) < 127)
+        return text[:40]
+
+    @staticmethod
+    def _clean_colors(raw) -> dict:
+        """Keep only well-formed 8-digit hex ARGB values for modes 1-8."""
+        clean: dict = {}
+        if not isinstance(raw, dict):
+            return clean
+        for mode, pair in raw.items():
+            if str(mode) not in {str(n) for n in (*range(1, 10), 16, 18)} or not isinstance(pair, dict):
+                continue
+            entry = {}
+            for key in ("text", "bg"):
+                value = str(pair.get(key, "")).upper()
+                if len(value) == 8 and all(c in "0123456789ABCDEF" for c in value):
+                    entry[key] = value
+            if entry:
+                clean[str(mode)] = entry
+        return clean
 
     @classmethod
     def load(cls, path: Path) -> "AppSettings":
@@ -58,7 +115,7 @@ class AppSettings:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             has_saved_modes = "cycle_modes" in data
-            modes = tuple(mode for mode in data.get("cycle_modes", LIVE_CPU_MODES) if mode in LIVE_CPU_MODES)
+            modes = tuple(mode for mode in data.get("cycle_modes", LIVE_CPU_MODES) if mode in ALL_DISPLAY_MODES)
             # The first QoL build stored only the three CPU modes because those
             # were all it could acquire. Upgrade that exact legacy default to
             # the new complete 1-7 sequence; custom future subsets stay intact.
@@ -80,7 +137,14 @@ class AppSettings:
                 auto_connect=bool(data.get("auto_connect", False)),
                 auto_start_lhm=bool(data.get("auto_start_lhm", False)),
                 start_with_windows=bool(data.get("start_with_windows", False)),
-                diagnostic_logging=data.get("diagnostic_logging") is True,
+                theme=data.get("theme", "auto") if data.get("theme", "auto") in ("auto", "dark", "light") else "auto",
+                colors=cls._clean_colors(data.get("colors")),
+                orientation=data.get("orientation", 1) if data.get("orientation", 1) in (1, 2, 3, 4) else 1,
+                logo_text=cls._clean_logo_text(data.get("logo_text", "MAKE IT YOURS.")),
+                ring_ranges=cls._clean_ring_ranges(data.get("ring_ranges")),
+                sync_clock=bool(data.get("sync_clock", True)),
+                adb_path=str(data.get("adb_path", "")).strip(),
+                hwinfo_url=str(data.get("hwinfo_url", "")).strip(),
             )
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return cls()

@@ -6,24 +6,32 @@
 
 from __future__ import annotations
 
-import ctypes
-import json
-import math
-import sys
 import threading
 import tkinter as tk
+import os
+import sys
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import colorchooser, messagebox, ttk
+
+# Pillow/pystray live in ./vendor (pip install --target vendor), so the panel starts the same
+# way from a double-click, the Run key or Task Scheduler without depending on user site-packages.
+_vendor = Path(__file__).resolve().parent / "vendor"
+if _vendor.is_dir() and str(_vendor) not in sys.path:
+    sys.path.insert(0, str(_vendor))
 
 from PIL import Image, ImageTk
 
+from app_paths import DATA_DIR, RESOURCE_DIR
 from app_state import AppSettings, DisplayCycle, MetricStats
 
+import theme
+import haf_device
+import hwinfo_sensors
+from hwinfo_sensors import HwinfoStream, read_once_hwinfo
 from cpu_sensors import (
-    ElevatedFrequencyStream,
-    read_once_elevated,
+    select_case_fan_1_rpm,
     select_cpu_fan_rpm,
     select_cpu_package_temperature,
     select_cpu_total_load,
@@ -50,11 +58,14 @@ from haf_protocol import (
     build_cpu_temperature_frame,
     build_provisional_metric_frame,
 )
+from haf_protocol import DEFAULT_BACKGROUND_COLOR, DEFAULT_RING_RANGES
+from haf_protocol import ORIENTATION_ACK, ORIENTATION_DEGREES, build_orientation_frame
+from haf_protocol import CLOCK_MODE as CLOCK_MODE_ID, LOGO_MODE as LOGO_MODE_ID, LOGO_TEXT, build_static_display_frame
 from windows_cpu_counters import read_once as read_windows_cpu_counters
 from windows_startup import is_enabled as startup_is_enabled, set_enabled as set_startup_enabled
 from tray_controller import TrayController, available as tray_available
 from log_housekeeping import cleanup_candidates, remove_candidates
-from version import LOCAL_TEST, __version__
+from version import __version__
 
 FREQUENCY_MODE = "CPU frequency"
 GPU_FREQUENCY_MODE = "GPU frequency"
@@ -64,6 +75,7 @@ CPU_USAGE_MODE = "CPU usage"
 GPU_USAGE_MODE = "GPU usage"
 RAM_USAGE_MODE = "RAM usage"
 CPU_FAN_MODE = "CPU fan"
+CASE_FAN_1_MODE = "Case fan 1"
 LIVE_MODES = (
     FREQUENCY_MODE,
     GPU_FREQUENCY_MODE,
@@ -73,7 +85,13 @@ LIVE_MODES = (
     GPU_USAGE_MODE,
     RAM_USAGE_MODE,
     CPU_FAN_MODE,
+    CASE_FAN_1_MODE,
 )
+CLOCK_MODE = "Clock"
+LOGO_MODE = "Logo"
+# Sensor-less displays (Iris modes 16 and 18); opt-in through the display-order slots.
+CLOCK_24H_MODE = "Clock 24h"   # logo frame (mode 18) with the text HH:MM; the stock clock digits are 12 h only
+ALL_DISPLAY_MODES = LIVE_MODES + (CLOCK_MODE, LOGO_MODE, CLOCK_24H_MODE)
 CYCLE_SLOT_OFF = "Off"
 MODE_CONFIGS = {
     FREQUENCY_MODE: (1, MIN_MHZ, MAX_MHZ, 1500, "MHz", "extended range"),
@@ -92,14 +110,8 @@ MODE_CONFIGS = {
 }
 class HafApp(tk.Tk):
     def __init__(self) -> None:
-        if sys.platform == "win32":
-            # Give the taskbar an application identity before Tk creates a window.
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "DeDaMrAzR.HAF700EVO.IrisLCDControl"
-            )
         super().__init__()
-        test_label = f" (test {LOCAL_TEST})" if LOCAL_TEST is not None else ""
-        self.title(f"HAF 700 EVO Iris Control v{__version__}{test_label}")
+        self.title(f"HAF 700 EVO Iris Control v{__version__}")
         # Seven live cards and the evidence log fit comfortably on the 1080p
         # development display at this size without forcing tiny fonts.
         self.geometry("1450x930")
@@ -107,24 +119,20 @@ class HafApp(tk.Tk):
         self._set_icon()
         self._configure_styles()
         log_name = datetime.now().strftime("session_%Y%m%d_%H%M%S.jsonl")
-        self.log_path = Path(__file__).parent / "logs" / log_name
-        self.settings_path = Path(__file__).parent / "settings.json"
+        self.log_path = DATA_DIR / "logs" / log_name
+        self.device = HafDevice(EventLog(self.log_path, self._device_event))
+        self.settings_path = DATA_DIR / "settings.json"
         self.settings = AppSettings.load(self.settings_path)
-        self.diagnostic_logging = tk.BooleanVar(value=self.settings.diagnostic_logging)
-        self._log_expiry_id: str | None = None
-        self.device = HafDevice(EventLog(
-            self.log_path, self._device_event, enabled=self.settings.diagnostic_logging,
-        ))
         self.mode = tk.StringVar(value=FREQUENCY_MODE)
         self.value = tk.IntVar(value=1500)
         self.status = tk.StringVar(value="Disconnected - no device action has occurred")
         self.connection_status = tk.StringVar(value="DISCONNECTED")
         self.sensor_status = tk.StringVar(value="Not sampled")
         self.connected_ui = False
-        self._connection_check_id: str | None = None
+        self._connection_check_id: str | None = None   # after() id of the unplug watcher
         self.lhm_live_running = False
         self._lhm_live_stop = threading.Event()
-        self._lhm_stream: ElevatedFrequencyStream | None = None
+        self._lhm_stream: HwinfoStream | None = None
         self.lhm_live_mode: str | None = None
         self.last_expected_lcd: str | None = None
         self.metric_stats = {
@@ -136,15 +144,26 @@ class HafApp(tk.Tk):
             GPU_USAGE_MODE: MetricStats(),
             RAM_USAGE_MODE: MetricStats(),
             CPU_FAN_MODE: MetricStats(),
+            CASE_FAN_1_MODE: MetricStats(),
         }
         self.metric_current_vars = {mode: tk.StringVar(value="--") for mode in self.metric_stats}
         self.metric_range_vars = {mode: tk.StringVar(value="Min --  |  Max --") for mode in self.metric_stats}
         self.metric_progress_vars = {mode: tk.DoubleVar(value=0) for mode in self.metric_stats}
+        haf_device.ADB_PATH_OVERRIDE = self.settings.adb_path
+        hwinfo_sensors.URL_OVERRIDE = self.settings.hwinfo_url
+        self.sync_clock_var = tk.BooleanVar(value=self.settings.sync_clock)
+        self.adb_path_var = tk.StringVar(value=self.settings.adb_path)
+        self.hwinfo_url_var = tk.StringVar(value=self.settings.hwinfo_url)
+        self.logo_text_var = tk.StringVar(value=self.settings.logo_text)
+        self._logo_text_live = self.settings.logo_text   # plain str: the worker thread must not touch Tk vars
+        self.logo_text_var.trace_add(
+            "write", lambda *_a: setattr(self, "_logo_text_live", AppSettings._clean_logo_text(self.logo_text_var.get()))
+        )
         self.cycle_enabled = tk.BooleanVar(value=self.settings.cycle_enabled)
         self.cycle_seconds = tk.IntVar(value=self.settings.cycle_seconds)
         self.cycle_status = tk.StringVar(value="Cycle off")
-        saved_cycle_modes = list(self.settings.cycle_modes[: len(LIVE_MODES)])
-        saved_cycle_modes.extend([CYCLE_SLOT_OFF] * (len(LIVE_MODES) - len(saved_cycle_modes)))
+        saved_cycle_modes = list(self.settings.cycle_modes[: len(ALL_DISPLAY_MODES)])
+        saved_cycle_modes.extend([CYCLE_SLOT_OFF] * (len(ALL_DISPLAY_MODES) - len(saved_cycle_modes)))
         self.cycle_slot_vars = [tk.StringVar(value=mode) for mode in saved_cycle_modes]
         self._display_cycle: DisplayCycle | None = None
         # Tkinter widgets may only be touched by the main thread. The helper
@@ -155,6 +174,13 @@ class HafApp(tk.Tk):
         self.auto_start_lhm = tk.BooleanVar(value=self.settings.auto_start_lhm)
         self.minimize_to_tray = tk.BooleanVar(value=self.settings.minimize_to_tray)
         self.start_with_windows = tk.BooleanVar(value=startup_is_enabled(Path(__file__)))
+        self.theme_var = tk.StringVar(value=self.settings.theme)
+        # Plain dict (not Tk variables): the live worker thread reads it.
+        self._colors_live: dict = dict(self.settings.colors)
+        # Plain dict as well (read by the worker thread): mode -> {"lower", "upper"}
+        self._ring_live: dict = {k: dict(v) for k, v in self.settings.ring_ranges.items()}
+        self.ring_vars: dict = {}
+        self.color_swatches: dict = {}
         self._tray: TrayController | None = None
         self._exiting = False
         # Keep one pending auto-start callback at most. Without this guard a
@@ -164,27 +190,106 @@ class HafApp(tk.Tk):
         self._lcd_transmission_paused = threading.Event()
         self._power_resume_mode: str | None = None
         self._lcd_power_state: str | None = None
-        self._lcd_dark = False
         self.lcd_power_status = tk.StringVar(value="UNKNOWN")
         self._build_ui()
         self.status.trace_add("write", self._status_changed)
         self._append_activity(self.status.get())
         self._append_activity(f"Target: {TARGET_SERIAL}")
-        if self.settings.diagnostic_logging:
-            self._apply_diagnostic_logging()
+        self._append_activity(f"Session log: {self.log_path.name}")
         self.protocol("WM_DELETE_WINDOW", self._window_close_requested)
         self.after(500, self._apply_launch_preferences)
 
-    def _configure_styles(self) -> None:
+    def _configure_styles(self, mode: str | None = None) -> None:
+        if mode is None:
+            # Settings are loaded after the styles in __init__, so read the theme directly.
+            mode = AppSettings.load(DATA_DIR / "settings.json").theme
+        pal = self.palette = theme.apply(self, mode)
         style = ttk.Style(self)
         style.configure("Title.TLabel", font=("Segoe UI", 20, "bold"))
-        style.configure("Subtitle.TLabel", foreground="#555555")
-        style.configure("Disconnected.Status.TLabel", font=("Segoe UI", 9, "bold"), foreground="#9B1C1C")
-        style.configure("Connected.Status.TLabel", font=("Segoe UI", 9, "bold"), foreground="#16733A")
+        style.configure("Subtitle.TLabel", foreground=pal["subtle"])
+        style.configure("Disconnected.Status.TLabel", font=("Segoe UI", 9, "bold"), foreground=pal["bad"])
+        style.configure("Connected.Status.TLabel", font=("Segoe UI", 9, "bold"), foreground=pal["ok"])
         style.configure("Primary.TButton", font=("Segoe UI", 9, "bold"))
         style.configure("Section.TLabelframe.Label", font=("Segoe UI", 10, "bold"))
         style.configure("MetricValue.TLabel", font=("Segoe UI", 17, "bold"))
-        style.configure("MetricTitle.TLabel", font=("Segoe UI", 9, "bold"), foreground="#444444")
+        style.configure("MetricTitle.TLabel", font=("Segoe UI", 9, "bold"), foreground=pal["metric_title"])
+
+    def _frame_colors(self, mode: int) -> dict:
+        """Frame keyword arguments for one LCD mode; empty = stock white on black."""
+        entry = self._colors_live.get(str(mode), {})
+        colors: dict = {}
+        if "text" in entry:
+            colors["text_color"] = int(entry["text"], 16)
+        if "bg" in entry:
+            colors["background_color"] = int(entry["bg"], 16)
+            # A chosen colour only shows with background type 0 (verified: ring turns red/green on the Iris).
+            # Black is the stock default (and what older settings files store), so it must not switch the type.
+            if colors["background_color"] != DEFAULT_BACKGROUND_COLOR:
+                colors["background_state"] = 0
+        ring = self._ring_live.get(str(mode))
+        if ring:   # only modes 1-9 can have an entry; clock/logo frames never get one
+            colors["ring"] = (ring["lower"], ring["upper"])
+        return colors
+
+    def _static_colors(self, mode_id: int) -> dict:
+        """Colours for clock/logo: a chosen background colour switches to the solid-colour background."""
+        return self._frame_colors(mode_id)
+
+    def _ring_changed(self, number: int) -> None:
+        """Copy one mode's spinbox pair into the thread-safe dict; invalid input keeps the last good value."""
+        try:
+            lower = int(self.ring_vars[number][0].get())
+            upper = int(self.ring_vars[number][1].get())
+        except (tk.TclError, ValueError):
+            return
+        if 0 <= lower <= upper <= 0xFFFF:
+            self._ring_live[str(number)] = {"lower": lower, "upper": upper}
+
+    def _reset_ring_ranges(self) -> None:
+        self._ring_live = {}
+        for number, (lower_var, upper_var) in self.ring_vars.items():
+            lower, upper = DEFAULT_RING_RANGES[number]
+            lower_var.set(lower)
+            upper_var.set(upper)
+        self._ring_live = {}   # the sets above re-filled it; stock values need no entry
+        self._append_activity("Ring ranges reset to stock values (not saved yet)")
+
+    def _color_value(self, number: int, key: str) -> str:
+        default = "FFFFFFFF" if key == "text" else "FF000000"
+        return self._colors_live.get(str(number), {}).get(key, default)
+
+    def _refresh_swatches(self) -> None:
+        for (number, key), button in self.color_swatches.items():
+            rgb = "#" + self._color_value(number, key)[2:]
+            button.configure(bg=rgb, activebackground=rgb)
+
+    def _pick_color(self, number: int, key: str) -> None:
+        current = "#" + self._color_value(number, key)[2:]
+        chosen = colorchooser.askcolor(color=current, parent=self, title=f"Mode {number} {key} color")
+        if not chosen or not chosen[1]:
+            return
+        self._colors_live.setdefault(str(number), {})[key] = "FF" + chosen[1][1:].upper()
+        self._refresh_swatches()
+        self._append_activity(f"Color mode {number} {key} -> {chosen[1].upper()} (not saved yet)")
+
+    def _apply_rotation(self) -> None:
+        """Rotate the whole LCD (command 0x10, one-shot connection, own ACK)."""
+        degrees = int(self.rotation_var.get().rstrip("°"))
+        direction = next(key for key, value in ORIENTATION_DEGREES.items() if value == degrees)
+        try:
+            self.device.send(build_orientation_frame(direction), expect_ack=True, ack=ORIENTATION_ACK)
+        except Exception as exc:
+            self._append_activity(f"LCD rotation FAILED: {exc}")
+            messagebox.showerror("Rotation failed", str(exc))
+            return
+        self.settings.orientation = direction
+        self.settings.save(self.settings_path)
+        self._append_activity(f"LCD rotation set to {degrees} deg (command 0x10, ACK ok)")
+
+    def _reset_colors(self) -> None:
+        self._colors_live = {}
+        self._refresh_swatches()
+        self._append_activity("LCD colors reset to white on black (not saved yet)")
 
     def _status_changed(self, *_args) -> None:
         self._append_activity(self.status.get())
@@ -246,7 +351,7 @@ class HafApp(tk.Tk):
             if record.get("forward_absent"):
                 lines.append("ADB forward already absent")
             else:
-                lines.append(f"ADB forward removal exit {record.get('returncode')}")
+                lines.append(f"ADB forward removed (exit {record.get('returncode')})")
         elif event == "pre_reboot_forward_cleanup":
             lines.append(f"Pre-reboot forward cleanup exit {record.get('returncode')}")
         elif event == "reboot_requested":
@@ -283,17 +388,12 @@ class HafApp(tk.Tk):
             self.after(0, self._append_activity, line)
 
     def _set_icon(self) -> None:
-        asset_directory = Path(__file__).parent
-        ico_path = asset_directory / "haf_iris.ico"
-        if sys.platform == "win32" and ico_path.is_file():
-            try:
-                self.iconbitmap(default=str(ico_path))
-                self.iconbitmap(str(ico_path))
-                return
-            except tk.TclError:
-                pass
+        ico_path = RESOURCE_DIR / "haf_iris.ico"
+        icon_path = RESOURCE_DIR / "haf_iris.png"
         try:
-            image = Image.open(asset_directory / "avatar small.jpg")
+            if ico_path.exists():
+                self.iconbitmap(default=str(ico_path))
+            image = Image.open(icon_path)
             image.thumbnail((64, 64), Image.Resampling.LANCZOS)
             self._icon_image = ImageTk.PhotoImage(image)
             self.iconphoto(True, self._icon_image)
@@ -391,6 +491,7 @@ class HafApp(tk.Tk):
             (GPU_USAGE_MODE, "GPU USAGE", 100.0, "%"),
             (RAM_USAGE_MODE, "RAM USAGE", 100.0, "%"),
             (CPU_FAN_MODE, "CPU FAN", 3000.0, " RPM"),
+            (CASE_FAN_1_MODE, "CASE FAN 1", 3000.0, " RPM"),
         )
         for index, (metric_mode, title, maximum, unit) in enumerate(metric_specs):
             row, column = divmod(index, 4)
@@ -406,7 +507,7 @@ class HafApp(tk.Tk):
             ).pack(fill="x", pady=(5, 4))
             ttk.Label(card, textvariable=self.metric_range_vars[metric_mode]).pack(anchor="w")
             dashboard.columnconfigure(column, weight=1)
-        controls_row = 2
+        controls_row = 3   # row 2 now holds the ninth card (Case fan 1)
         ttk.Button(dashboard, text="Reset min/max", command=self._reset_metric_extrema).grid(
             row=controls_row, column=0, sticky="w", padx=4, pady=(10, 0)
         )
@@ -420,10 +521,10 @@ class HafApp(tk.Tk):
         ttk.Label(cycle_controls, text=" sec").pack(side="left")
         ttk.Button(cycle_controls, text="Next", command=self._cycle_next).pack(side="left", padx=(8, 0))
         ttk.Label(dashboard, text="Display order").grid(
-            row=3, column=0, sticky="w", padx=4, pady=(8, 2)
+            row=4, column=0, sticky="w", padx=4, pady=(8, 2)
         )
         cycle_slot_frame = ttk.Frame(dashboard)
-        cycle_slot_frame.grid(row=4, column=0, columnspan=4, sticky="ew", padx=4)
+        cycle_slot_frame.grid(row=5, column=0, columnspan=4, sticky="ew", padx=4)
         for index, variable in enumerate(self.cycle_slot_vars):
             slot = ttk.Frame(cycle_slot_frame)
             slot.grid(row=index // 4, column=index % 4, sticky="ew", padx=(0, 8), pady=2)
@@ -431,7 +532,7 @@ class HafApp(tk.Tk):
             selector = ttk.Combobox(
                 slot,
                 textvariable=variable,
-                values=(CYCLE_SLOT_OFF, *LIVE_MODES),
+                values=(CYCLE_SLOT_OFF, *ALL_DISPLAY_MODES),
                 state="readonly",
                 width=18,
             )
@@ -439,7 +540,7 @@ class HafApp(tk.Tk):
             selector.bind("<<ComboboxSelected>>", self._cycle_slots_changed)
             cycle_slot_frame.columnconfigure(index % 4, weight=1)
         ttk.Label(dashboard, textvariable=self.cycle_status, style="Subtitle.TLabel").grid(
-            row=5, column=0, columnspan=4, sticky="w", padx=4, pady=(7, 0)
+            row=6, column=0, columnspan=4, sticky="w", padx=4, pady=(7, 0)
         )
 
         sensors = ttk.LabelFrame(
@@ -454,11 +555,11 @@ class HafApp(tk.Tk):
         )
         self.sensor_probe_button.pack(side="right", padx=(12, 0))
         self.lhm_stop_button = ttk.Button(
-            sensors, text="Stop LHM", command=self._stop_lhm_live, state="disabled"
+            sensors, text="Stop HWiNFO", command=self._stop_lhm_live, state="disabled"
         )
         self.lhm_stop_button.pack(side="right", padx=(8, 0))
         self.lhm_start_button = ttk.Button(
-            sensors, text="Start LHM live...", command=self._start_lhm_live, state="disabled"
+            sensors, text="Start HWiNFO live", command=self._start_lhm_live, state="disabled"
         )
         self.lhm_start_button.pack(side="right", padx=(12, 0))
 
@@ -493,15 +594,33 @@ class HafApp(tk.Tk):
             advanced, text="Read LCD UI", command=self._read_lcd_ui, state="disabled"
         )
         self.read_lcd_ui_button.grid(row=1, column=2, sticky="e", pady=(10, 0))
+        ttk.Label(advanced, text="LCD rotation").grid(
+            row=2, column=0, sticky="w", pady=(10, 0)
+        )
+        self.rotation_var = tk.StringVar(value=f"{ORIENTATION_DEGREES[self.settings.orientation]}°")
+        rotation_box = ttk.Frame(advanced)
+        rotation_box.grid(row=2, column=2, sticky="e", pady=(10, 0))
+        ttk.Combobox(
+            rotation_box, textvariable=self.rotation_var, state="readonly", width=6,
+            values=[f"{deg}°" for deg in ORIENTATION_DEGREES.values()],
+        ).pack(side="left")
+        self.rotation_button = ttk.Button(
+            rotation_box, text="Apply", command=self._apply_rotation, state="disabled"
+        )
+        self.rotation_button.pack(side="left", padx=(8, 0))
+        ttk.Label(advanced, text="Logo text (max 40, ASCII)").grid(row=3, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(advanced, textvariable=self.logo_text_var, width=28).grid(
+            row=3, column=1, columnspan=2, sticky="ew", padx=(12, 0), pady=(10, 0)
+        )
         advanced.columnconfigure(1, weight=1)
 
         preferences = ttk.LabelFrame(
-            right, text="Preferences", padding=12, style="Section.TLabelframe"
+            right, text="Startup and window", padding=12, style="Section.TLabelframe"
         )
         preferences.pack(fill="x", pady=(0, 14))
         ttk.Checkbutton(preferences, text="Start minimized", variable=self.start_minimized).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(preferences, text="Connect to LCD on launch", variable=self.auto_connect).grid(row=0, column=1, sticky="w", padx=(14, 0))
-        ttk.Checkbutton(preferences, text="Start LHM after connection", variable=self.auto_start_lhm).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(preferences, text="Start HWiNFO after connection", variable=self.auto_start_lhm).grid(row=1, column=0, sticky="w", pady=(6, 0))
         ttk.Checkbutton(preferences, text="Start with Windows", variable=self.start_with_windows).grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(6, 0))
         tray_check = ttk.Checkbutton(preferences, text="Close to notification area", variable=self.minimize_to_tray)
         tray_check.grid(row=2, column=0, sticky="w", pady=(6, 0))
@@ -509,17 +628,87 @@ class HafApp(tk.Tk):
             tray_check.configure(state="disabled")
             self.minimize_to_tray.set(False)
             ttk.Label(preferences, text="Tray component not installed", style="Subtitle.TLabel").grid(row=2, column=1, sticky="w", padx=(14, 0), pady=(6, 0))
-        ttk.Button(preferences, text="Save preferences", command=self._save_preferences).grid(row=0, column=2, rowspan=3, sticky="e", padx=(14, 0))
+        ttk.Checkbutton(preferences, text="Set Iris clock to PC time on connect", variable=self.sync_clock_var).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
+        ttk.Label(preferences, text="ADB path (empty = auto)").grid(row=6, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(preferences, textvariable=self.adb_path_var, width=34).grid(
+            row=6, column=1, columnspan=2, sticky="ew", padx=(14, 0), pady=(8, 0)
+        )
+        ttk.Label(preferences, text="HWiNFO URL (empty = mapping file)").grid(row=7, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(preferences, textvariable=self.hwinfo_url_var, width=34).grid(
+            row=7, column=1, columnspan=2, sticky="ew", padx=(14, 0), pady=(8, 0)
+        )
+        ttk.Label(
+            preferences, text="ADB path and URL apply on the next connect / live start.",
+            style="Subtitle.TLabel",
+        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Label(preferences, text="Theme").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Combobox(
+            preferences, textvariable=self.theme_var, values=("auto", "dark", "light"),
+            state="readonly", width=8,
+        ).grid(row=4, column=1, sticky="w", padx=(14, 0), pady=(8, 0))
+        self.save_button = ttk.Button(preferences, text="Save preferences", command=self._save_preferences)
+        self.save_button.grid(row=0, column=2, rowspan=3, sticky="e", padx=(14, 0))
         ttk.Button(preferences, text="Clean old logs...", command=self._clean_old_logs).grid(
             row=3, column=0, sticky="w", pady=(8, 0)
         )
-        ttk.Checkbutton(
+        ttk.Label(
             preferences,
-            text="Save diagnostic logs (48 hours)",
-            variable=self.diagnostic_logging,
-            command=self._apply_diagnostic_logging,
-        ).grid(row=3, column=1, sticky="w", padx=(14, 0), pady=(8, 0))
+            text="Keeps 10 sessions, 5 helper streams and 5 probes",
+            style="Subtitle.TLabel",
+        ).grid(row=3, column=1, columnspan=2, sticky="w", padx=(14, 0), pady=(8, 0))
         preferences.columnconfigure(1, weight=1)
+
+        colors = ttk.LabelFrame(
+            right, text="LCD colors (text / ring or background)", padding=10, style="Section.TLabelframe"
+        )
+        colors.pack(fill="x", pady=(0, 14))
+        color_entries = [(name, i + 1) for i, name in enumerate(LIVE_MODES)]
+        color_entries += [(CLOCK_MODE, CLOCK_MODE_ID), (LOGO_MODE, LOGO_MODE_ID)]
+        for index, (mode_name, number) in enumerate(color_entries):
+            row, base = index // 2, (index % 2) * 3
+            ttk.Label(colors, text=mode_name).grid(row=row, column=base, sticky="w", padx=(0, 8), pady=2)
+            for offset, key in ((1, "text"), (2, "bg")):
+                swatch = tk.Button(
+                    colors, width=3, relief="solid", bd=1,
+                    command=lambda n=number, k=key: self._pick_color(n, k),
+                )
+                swatch.grid(row=row, column=base + offset, padx=(0, 6), pady=2)
+                self.color_swatches[(number, key)] = swatch
+        ttk.Button(colors, text="Reset colors", command=self._reset_colors).grid(
+            row=6, column=0, sticky="w", pady=(6, 0)
+        )
+        ttk.Label(
+            colors, text="Applies to the next live frame; Save preferences keeps it.",
+            style="Subtitle.TLabel",
+        ).grid(row=6, column=1, columnspan=5, sticky="w", padx=(14, 0), pady=(6, 0))
+        self._refresh_swatches()
+
+        rings = ttk.LabelFrame(
+            right, text="Ring range (lower / upper)", padding=10, style="Section.TLabelframe"
+        )
+        rings.pack(fill="x", pady=(0, 14))
+        for index, mode_name in enumerate(LIVE_MODES):
+            number = index + 1
+            saved = self._ring_live.get(str(number))
+            lower, upper = (saved["lower"], saved["upper"]) if saved else DEFAULT_RING_RANGES[number]
+            lower_var, upper_var = tk.IntVar(value=lower), tk.IntVar(value=upper)
+            self.ring_vars[number] = (lower_var, upper_var)
+            row, base = index // 2, (index % 2) * 3
+            ttk.Label(rings, text=mode_name).grid(row=row, column=base, sticky="w", padx=(0, 8), pady=2)
+            for offset, var in ((1, lower_var), (2, upper_var)):
+                ttk.Spinbox(rings, from_=0, to=0xFFFF, width=6, textvariable=var).grid(
+                    row=row, column=base + offset, padx=(0, 6), pady=2
+                )
+                var.trace_add("write", lambda *_a, n=number: self._ring_changed(n))
+        ttk.Button(rings, text="Reset ranges", command=self._reset_ring_ranges).grid(
+            row=5, column=0, sticky="w", pady=(6, 0)
+        )
+        ttk.Label(
+            rings, text="Warning bands of the ring; effect not verified. Save preferences keeps it.",
+            style="Subtitle.TLabel",
+        ).grid(row=5, column=1, columnspan=5, sticky="w", padx=(14, 0), pady=(6, 0))
 
         activity = ttk.LabelFrame(
             right, text="Activity log", padding=10, style="Section.TLabelframe"
@@ -534,6 +723,7 @@ class HafApp(tk.Tk):
             padx=8,
             pady=8,
         )
+        theme.style_text(self.log_text, self.palette)
         log_scrollbar = ttk.Scrollbar(activity, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scrollbar.set)
         self.log_text.pack(side="left", fill="both", expand=True)
@@ -553,8 +743,8 @@ class HafApp(tk.Tk):
         self.connect_button.configure(state="disabled" if connected else "normal")
         self.disconnect_button.configure(state="normal" if connected else "disabled")
         self.reboot_button.configure(state="normal" if connected else "disabled")
+        self.rotation_button.configure(state="normal" if connected else "disabled")
         if not connected:
-            self.last_expected_lcd = None
             self._update_lcd_power_state(None)
         else:
             self._refresh_power_button_states()
@@ -568,6 +758,7 @@ class HafApp(tk.Tk):
             self._stop_lhm_live("Live LHM test stopped because the LCD disconnected")
 
     def _check_lcd_connection(self) -> None:
+        """Every 2 s: the ADB forward disappears when the Iris is unplugged (upstream v0.0.4)."""
         self._connection_check_id = None
         if not self.connected_ui:
             return
@@ -576,19 +767,20 @@ class HafApp(tk.Tk):
                 self._connection_check_id = self.after(2000, self._check_lcd_connection)
                 return
         except (OSError, ValueError) as exc:
-            self._lcd_connection_lost(f"ADB unavailable: {exc}", forward_gone=True)
+            self._lcd_connection_lost(f"ADB unavailable: {exc}")
         else:
-            self._lcd_connection_lost("ADB forward disappeared", forward_gone=True)
+            self._lcd_connection_lost("ADB forward disappeared")
 
-    def _lcd_connection_lost(self, reason: str, *, forward_gone: bool = False) -> None:
+    def _lcd_connection_lost(self, reason: str) -> None:
         if not self.connected_ui:
             return
         self._set_connected_ui(False)
         try:
-            self.device.disconnect(forward_gone=forward_gone)
+            self.device.disconnect(forward_gone=True)
         except Exception as exc:
             self._append_activity(f"LCD connection cleanup failed: {exc}")
         self.status.set(f"LCD connection lost: {reason}")
+        self._append_activity(f"LCD connection lost: {reason}")
 
     def _start_lhm_live(self) -> None:
         if self.lhm_live_running:
@@ -606,21 +798,19 @@ class HafApp(tk.Tk):
             return
         self.lhm_live_mode = selected
         self.lhm_live_running = True
-        self._lhm_live_stop = threading.Event()
-        self._lhm_stream = ElevatedFrequencyStream()
+        self._lhm_live_stop.clear()
+        self._lhm_stream = HwinfoStream()
         self.lhm_start_button.configure(state="disabled")
         self.lhm_stop_button.configure(state="normal")
         self.mode_selector.configure(state="disabled")
         self._append_activity(
-            f"LHM LIVE START: mode={selected}, persistent helper, 2s cadence; approve UAC"
+            f"HWiNFO LIVE START: mode={selected}, RemoteHWInfo source, 2s cadence"
         )
         # The helper already returns frequency, package temperature, and total
         # load together. Cycling therefore changes only which value we encode;
         # it does not start another sensor process or add another poll.
         self._start_display_cycle()
-        threading.Thread(
-            target=self._lhm_live_worker, args=(self._lhm_stream, self._lhm_live_stop), daemon=True,
-        ).start()
+        threading.Thread(target=self._lhm_live_worker, daemon=True).start()
 
     def _stop_lhm_live(self, message: str = "Live LHM test stopped") -> None:
         was_running = self.lhm_live_running
@@ -641,14 +831,17 @@ class HafApp(tk.Tk):
             self.device.close_live_session("lhm_live_stop")
             self._append_activity(message)
 
-    def _lhm_live_worker(self, stream: ElevatedFrequencyStream, stop: threading.Event) -> None:
+    def _lhm_live_worker(self) -> None:
+        stream = self._lhm_stream
         previous_cpu_ms: float | None = None
         previous_sample_time: datetime | None = None
         try:
+            if stream is None:
+                raise RuntimeError("LHM frequency stream was not initialized")
             stream.start()
-            while not stop.is_set():
+            while not self._lhm_live_stop.is_set():
                 for sample in stream.read_new():
-                    if stop.is_set():
+                    if self._lhm_live_stop.is_set():
                         break
                     if not sample.get("is_elevated"):
                         raise RuntimeError("persistent LHM helper is not elevated")
@@ -670,7 +863,7 @@ class HafApp(tk.Tk):
                         value = select_load_weighted_frequency(sample)
                         if not MIN_MHZ <= value <= MAX_MHZ:
                             raise ValueError(f"LHM sample {value} MHz is outside {MIN_MHZ}-{MAX_MHZ} MHz")
-                        frame = build_cpu_frequency_frame(value, persist=False, ring_profile="stock")
+                        frame = build_cpu_frequency_frame(value, persist=False, ring_profile="stock", **self._frame_colors(1))
                         expected = self._format_expected_frequency(value)
                         metric_message = (
                             f"clock winner={winner.get('name')} raw={raw_clock} MHz "
@@ -681,7 +874,7 @@ class HafApp(tk.Tk):
                         source_identifier = "derived:load_weighted_core_clock"
                     elif live_mode == GPU_FREQUENCY_MODE:
                         value = select_gpu_core_frequency(sample)
-                        frame = build_provisional_metric_frame(2, value, persist=False)
+                        frame = build_provisional_metric_frame(2, value, persist=False, **self._frame_colors(2))
                         expected = self._format_expected_frequency(value)
                         metric_message = f"GPU Core clock={gpu_clock} MHz -> encoded={value} MHz"
                         strategy = "gpu_core_clock"
@@ -692,7 +885,7 @@ class HafApp(tk.Tk):
                             raise ValueError(
                                 f"LHM CPU Package {value} C is outside {MIN_TEMPERATURE_C}-{MAX_TEMPERATURE_C} C"
                             )
-                        frame = build_cpu_temperature_frame(value, persist=False)
+                        frame = build_cpu_temperature_frame(value, persist=False, **self._frame_colors(3))
                         expected = str(value)
                         metric_message = (
                             f"CPU Package={package_temp} C Core Average={core_average_temp} C "
@@ -702,14 +895,14 @@ class HafApp(tk.Tk):
                         source_identifier = "/intelcpu/0/temperature/26"
                     elif live_mode == GPU_TEMPERATURE_MODE:
                         value = select_gpu_core_temperature(sample)
-                        frame = build_provisional_metric_frame(4, value, persist=False)
+                        frame = build_provisional_metric_frame(4, value, persist=False, **self._frame_colors(4))
                         expected = str(value)
                         metric_message = f"GPU Core temperature={gpu_temp} C -> encoded={value} C"
                         strategy = "gpu_core_temperature"
                         source_identifier = sample.get("gpu_core_temperature_identifier")
                     elif live_mode == CPU_USAGE_MODE:
                         value = select_cpu_total_load(sample)
-                        frame = build_provisional_metric_frame(5, value, persist=False)
+                        frame = build_provisional_metric_frame(5, value, persist=False, **self._frame_colors(5))
                         expected = str(value)
                         metric_message = (
                             f"CPU Total={sample.get('cpu_total_load_percent')}% "
@@ -719,21 +912,21 @@ class HafApp(tk.Tk):
                         source_identifier = "/intelcpu/0/load/0"
                     elif live_mode == GPU_USAGE_MODE:
                         value = select_gpu_core_load(sample)
-                        frame = build_provisional_metric_frame(6, value, persist=False)
+                        frame = build_provisional_metric_frame(6, value, persist=False, **self._frame_colors(6))
                         expected = str(value)
                         metric_message = f"GPU Core load={gpu_load}% -> encoded={value}%"
                         strategy = "gpu_core_load"
                         source_identifier = sample.get("gpu_core_load_identifier")
                     elif live_mode == RAM_USAGE_MODE:
                         value = select_memory_load(sample)
-                        frame = build_provisional_metric_frame(7, value, persist=False)
+                        frame = build_provisional_metric_frame(7, value, persist=False, **self._frame_colors(7))
                         expected = str(value)
                         metric_message = f"Memory load={memory_load}% -> encoded={value}%"
                         strategy = "memory_load"
                         source_identifier = sample.get("memory_load_identifier")
                     elif live_mode == CPU_FAN_MODE:
                         value = select_cpu_fan_rpm(sample)
-                        frame = build_provisional_metric_frame(8, value, persist=False)
+                        frame = build_provisional_metric_frame(8, value, persist=False, **self._frame_colors(8))
                         expected = str(value)
                         metric_message = (
                             f"CPU fan={cpu_fan_rpm} RPM source={sample.get('cpu_fan_hardware_name')} "
@@ -741,6 +934,45 @@ class HafApp(tk.Tk):
                         )
                         strategy = "cpu_named_or_sole_active_non_gpu_fan"
                         source_identifier = sample.get("cpu_fan_identifier")
+                    elif live_mode == CASE_FAN_1_MODE:
+                        value = select_case_fan_1_rpm(sample)
+                        frame = build_provisional_metric_frame(9, value, persist=False, **self._frame_colors(9))
+                        expected = str(value)
+                        metric_message = (
+                            f"Case fan 1={sample.get('case_fan_1_rpm')} RPM "
+                            f"source={sample.get('case_fan_1_name')} -> encoded={value} RPM"
+                        )
+                        strategy = "hwinfo_mapped_case_fan_1"
+                        source_identifier = sample.get("case_fan_1_name")
+                    elif live_mode == CLOCK_MODE:
+                        value = 0
+                        # value 1 = show the big digit overlay (hour/minute, date, weekday); per APK TimeView.setValue
+                        frame = build_static_display_frame(CLOCK_MODE_ID, value=1, **self._static_colors(CLOCK_MODE_ID))
+                        expected = "clock"
+                        metric_message = "Clock display with digits (no sensor)"
+                        strategy = "static_clock"
+                        source_identifier = "iris_mode_16"
+                    elif live_mode == LOGO_MODE:
+                        value = 0
+                        frame = build_static_display_frame(
+                            LOGO_MODE_ID, text=self._logo_text_live.encode("ascii"), scroll=1,
+                            **self._static_colors(LOGO_MODE_ID)
+                        )
+                        expected = "logo"
+                        metric_message = "Logo display (no sensor)"
+                        strategy = "static_logo"
+                        source_identifier = "iris_mode_18"
+                    elif live_mode == CLOCK_24H_MODE:
+                        value = 0
+                        now_text = datetime.now().strftime("%H:%M")
+                        frame = build_static_display_frame(
+                            LOGO_MODE_ID, text=now_text.encode("ascii"), scroll=0,
+                            **self._static_colors(LOGO_MODE_ID)
+                        )
+                        expected = now_text
+                        metric_message = f"Clock 24h {now_text} (logo frame text)"
+                        strategy = "static_clock_24h"
+                        source_identifier = "iris_mode_18_text_clock"
                     else:
                         raise RuntimeError(f"unsupported LHM live mode: {live_mode}")
                     sample_time = datetime.fromisoformat(str(sample["timestamp"]))
@@ -780,7 +1012,7 @@ class HafApp(tk.Tk):
                         encoded_unit=(
                             "MHz" if live_mode in (FREQUENCY_MODE, GPU_FREQUENCY_MODE)
                             else "C" if live_mode in (TEMPERATURE_MODE, GPU_TEMPERATURE_MODE)
-                            else "RPM" if live_mode == CPU_FAN_MODE
+                            else "RPM" if live_mode in (CPU_FAN_MODE, CASE_FAN_1_MODE)
                             else "%"
                         ),
                         helper_process_cpu_milliseconds=cpu_ms,
@@ -805,13 +1037,9 @@ class HafApp(tk.Tk):
                     # Disconnect/Stop can occur after this sample entered the
                     # loop. Recheck immediately before I/O so an expected user
                     # disconnect does not become a noisy transport error.
-                    if stop.is_set() or not self.connected_ui:
+                    if self._lhm_live_stop.is_set() or not self.connected_ui:
                         break
-                    try:
-                        self.device.send(frame, expect_ack=False)
-                    except ConnectionError as exc:
-                        self.after(0, self._live_connection_lost, stream, str(exc))
-                        break
+                    self.device.send(frame, expect_ack=False)
                     self.last_expected_lcd = expected
                     self.after(
                         0,
@@ -819,24 +1047,18 @@ class HafApp(tk.Tk):
                         f"TX complete mode={live_mode} expected_LCD={expected} "
                         "app_acceptance=unverified physical_display=unverified",
                     )
-                stop.wait(0.5)
+                self._lhm_live_stop.wait(0.5)
         except Exception as exc:
             self.after(0, self._append_activity, f"LHM LIVE ERROR: {type(exc).__name__}: {exc}")
         finally:
-            try:
-                stream.stop(8.0)
-            except Exception:
-                pass
-            self.after(0, self._lhm_live_finished, stream)
+            if stream is not None:
+                try:
+                    stream.stop(8.0)
+                except Exception:
+                    pass
+            self.after(0, self._lhm_live_finished)
 
-    def _live_connection_lost(self, stream: ElevatedFrequencyStream, reason: str) -> None:
-        if stream is self._lhm_stream and not self._lhm_live_stop.is_set():
-            self._lcd_connection_lost(reason)
-
-    def _lhm_live_finished(self, stream: ElevatedFrequencyStream) -> None:
-        if stream is not self._lhm_stream:
-            return
-        self._lhm_stream = None
+    def _lhm_live_finished(self) -> None:
         self.lhm_live_running = False
         self.lhm_live_mode = None
         self._stop_display_cycle()
@@ -855,6 +1077,7 @@ class HafApp(tk.Tk):
             GPU_USAGE_MODE: sample.get("gpu_core_load_percent"),
             RAM_USAGE_MODE: sample.get("memory_load_percent"),
             CPU_FAN_MODE: sample.get("cpu_fan_rpm"),
+            CASE_FAN_1_MODE: sample.get("case_fan_1_rpm"),
         }
         for metric_mode, raw in candidates.items():
             if raw is None:
@@ -869,7 +1092,7 @@ class HafApp(tk.Tk):
             elif metric_mode in (TEMPERATURE_MODE, GPU_TEMPERATURE_MODE):
                 current = f"{numeric:.0f} °C"
                 extrema = f"Min {stats.minimum:.0f}  |  Max {stats.maximum:.0f} °C"
-            elif metric_mode == CPU_FAN_MODE:
+            elif metric_mode in (CPU_FAN_MODE, CASE_FAN_1_MODE):
                 current = f"{numeric:.0f} RPM"
                 extrema = f"Min {stats.minimum:.0f}  |  Max {stats.maximum:.0f} RPM"
             else:
@@ -892,7 +1115,7 @@ class HafApp(tk.Tk):
                 )
             elif metric_mode in (TEMPERATURE_MODE, GPU_TEMPERATURE_MODE):
                 self.metric_range_vars[metric_mode].set(f"Min {stats.current:.0f}  |  Max {stats.current:.0f} °C")
-            elif metric_mode == CPU_FAN_MODE:
+            elif metric_mode in (CPU_FAN_MODE, CASE_FAN_1_MODE):
                 self.metric_range_vars[metric_mode].set(
                     f"Min {stats.current:.0f}  |  Max {stats.current:.0f} RPM"
                 )
@@ -911,7 +1134,7 @@ class HafApp(tk.Tk):
         """Return enabled slots in their visible order; Off slots disappear."""
         return tuple(
             variable.get() for variable in self.cycle_slot_vars
-            if variable.get() in LIVE_MODES
+            if variable.get() in ALL_DISPLAY_MODES
         )
 
     def _cycle_slots_changed(self, _event=None) -> None:
@@ -1028,13 +1251,28 @@ class HafApp(tk.Tk):
             f"{self.mode.get()} selected; APK mode {mode}, {confidence} control path"
         )
 
-    def _connect(self) -> None:
+    def _auto_connect_retry(self, attempt: int = 1) -> None:
+        """Startup auto-connect: the Iris may still be booting, so retry quietly (about 3 minutes)."""
+        if self.connected_ui or self._exiting:
+            return
+        if self._connect(quiet=True):
+            return
+        if attempt >= 36:
+            self._append_activity(f"Auto-connect gave up after {attempt} attempts")
+            return
+        self.after(5000, self._auto_connect_retry, attempt + 1)
+
+    def _connect(self, quiet: bool = False) -> bool:
         try:
             self.device.connect()
-            state = self.device.read_power_state()
             self._set_connected_ui(True)
-            self._update_lcd_power_state(*state)
+            self._update_lcd_power_state(self.device.read_wakefulness())
             self.status.set(f"Connected to {TARGET_SERIAL} through localhost:18888")
+            if self.sync_clock_var.get():
+                try:
+                    self._append_activity(f"Iris clock set to PC time: {self.device.sync_clock()}")
+                except Exception as exc:   # the clock display is optional; never block connecting
+                    self._append_activity(f"Iris clock sync failed: {exc}")
             # This preference belongs to every successful connection, not just
             # the initial application-launch path. That matters when the LCD is
             # slow to boot and the user reconnects manually a little later.
@@ -1042,15 +1280,12 @@ class HafApp(tk.Tk):
                 self._schedule_auto_lhm_start("successful connection")
             else:
                 self._append_activity("AUTO LHM skipped: preference is disabled")
+            return True
         except Exception as exc:
-            if self.device.connected:
-                self._set_connected_ui(False)
-                try:
-                    self.device.disconnect()
-                except Exception as cleanup_error:
-                    self._append_activity(f"LCD connection cleanup failed: {cleanup_error}")
             self.status.set(f"Connection failed: {exc}")
-            messagebox.showerror("Connection failed", str(exc))
+            if not quiet:
+                messagebox.showerror("Connection failed", str(exc))
+            return False
 
     def _schedule_auto_lhm_start(self, reason: str) -> None:
         """Schedule one visible, cancellable helper start on Tk's main thread."""
@@ -1059,8 +1294,6 @@ class HafApp(tk.Tk):
             return
         if self.lhm_live_running:
             self._append_activity(f"AUTO LHM skipped ({reason}): helper is already running")
-            return
-        if self._power_transition_running or self._lcd_power_state == "asleep" or self._lcd_dark:
             return
         self._cancel_auto_lhm_start()
         self._append_activity(f"AUTO LHM scheduled in 0.25s after {reason}")
@@ -1087,15 +1320,18 @@ class HafApp(tk.Tk):
 
     def _probe_cpu_sensors(self) -> None:
         self.sensor_probe_button.configure(state="disabled")
-        self.sensor_status.set("Waiting for UAC sensor helper...")
-        self._append_activity("CPU sensor probe started; approve the UAC prompt for the helper")
+        self.sensor_status.set("Reading HWiNFO (RemoteHWInfo)...")
+        self._append_activity("CPU sensor probe started (HWiNFO64 via RemoteHWInfo)")
         threading.Thread(target=self._read_cpu_sensors_worker, daemon=True).start()
 
     def _read_cpu_sensors_worker(self) -> None:
         try:
-            snapshot, summary = read_once_elevated()
-            windows_counters = read_windows_cpu_counters()
-            self.after(0, self._show_cpu_sensor_summary, summary, snapshot, windows_counters)
+            _snapshot, summary, evidence_path = read_once_hwinfo()
+            try:
+                windows_counters = read_windows_cpu_counters()
+            except Exception as exc:  # optional extra; its PowerShell helper is not shipped
+                windows_counters = {"evidence_path": f"(unavailable: {exc})"}
+            self.after(0, self._show_cpu_sensor_summary, summary, evidence_path, windows_counters)
         except Exception as exc:
             self.after(0, self.sensor_status.set, f"Sensor read failed: {exc}")
             self.after(0, self._append_activity, f"CPU sensor probe failed: {exc}")
@@ -1105,7 +1341,7 @@ class HafApp(tk.Tk):
     def _show_cpu_sensor_summary(
         self,
         summary: dict[str, object],
-        snapshot: dict,
+        evidence_path: Path,
         windows_counters: dict[str, object],
     ) -> None:
         total = summary.get("cpu_total") or {}
@@ -1127,18 +1363,7 @@ class HafApp(tk.Tk):
             f"LHM CPU: {summary.get('hardware_name')} | sensors={summary.get('sensor_count')} | "
             f"elevated={elevated}"
         )
-        if self.diagnostic_logging.get():
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            log_dir = self.log_path.parent
-            try:
-                log_dir.mkdir(parents=True, exist_ok=True)
-                probe_path = log_dir / f"cpu_probe_{stamp}.jsonl"
-                counters_path = log_dir / f"windows_cpu_counters_{stamp}.json"
-                probe_path.write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
-                counters_path.write_text(json.dumps(windows_counters, indent=2) + "\n", encoding="utf-8")
-                self._append_activity(f"Sensor evidence: {probe_path.name}, {counters_path.name}")
-            except OSError as exc:
-                self._append_activity(f"Could not save sensor evidence: {exc}")
+        self._append_activity(f"Sensor evidence: {evidence_path.name}")
         self._append_activity(
             f"CPU readings: load={cpu_load}% package={package_temp} C "
             f"core_average={core_average_temp} C mean_clock={average_clock} MHz"
@@ -1153,6 +1378,9 @@ class HafApp(tk.Tk):
         self._append_activity(
             f"Frequency estimates: active={windows_counters.get('active_frequency_estimate_mhz')} MHz "
             f"throughput_equivalent={throughput_equivalent} MHz (not a clock reading)"
+        )
+        self._append_activity(
+            f"Windows counter evidence: {Path(str(windows_counters.get('evidence_path'))).name}"
         )
         if package_temp is None or average_clock is None:
             self._append_activity(
@@ -1191,26 +1419,18 @@ class HafApp(tk.Tk):
         self.reboot_button.configure(state=state)
         self.apply_button.configure(state=state)
 
-    def _update_lcd_power_state(
-        self, wakefulness: str | None, backlight: int | None = None, window_blanked: bool = False,
-    ) -> None:
+    def _update_lcd_power_state(self, wakefulness: str | None) -> None:
         """Normalize Android power state and make the valid next action obvious."""
         normalized = wakefulness.lower() if wakefulness else None
         self._lcd_power_state = normalized if normalized in ("awake", "asleep") else None
-        self._lcd_dark = backlight == 0 or window_blanked
-        if self._lcd_power_state == "asleep":
-            label = "OFF"
-        elif self._lcd_power_state == "awake":
-            label = "BLANK" if self._lcd_dark else "AWAKE" if backlight is None else "ON"
-        else:
-            label = "UNKNOWN"
+        label = "ON" if self._lcd_power_state == "awake" else "OFF" if self._lcd_power_state == "asleep" else "UNKNOWN"
         self.lcd_power_status.set(label)
         self._refresh_power_button_states()
 
     def _refresh_power_button_states(self) -> None:
         can_use = self.connected_ui and not self._power_transition_running
         self.lcd_on_button.configure(
-            state="normal" if can_use and (self._lcd_power_state == "asleep" or self._lcd_dark) else "disabled"
+            state="normal" if can_use and self._lcd_power_state == "asleep" else "disabled"
         )
         self.lcd_off_button.configure(
             state="normal" if can_use and self._lcd_power_state == "awake" else "disabled"
@@ -1276,13 +1496,12 @@ class HafApp(tk.Tk):
 
     def _gentle_power_on_worker(self) -> None:
         try:
-            self.device.gentle_power_on()
-            state = self.device.read_power_state()
-            self.after(0, self._gentle_power_on_finished, state, None)
+            wakefulness = self.device.gentle_power_on()
+            self.after(0, self._gentle_power_on_finished, wakefulness, None)
         except Exception as exc:
             self.after(0, self._gentle_power_on_finished, None, exc)
 
-    def _gentle_power_on_finished(self, state: tuple[str, int | None, bool] | None, error: Exception | None) -> None:
+    def _gentle_power_on_finished(self, wakefulness: str | None, error: Exception | None) -> None:
         if error is not None:
             self.status.set(f"LCD ON failed: {error}")
             self._append_activity(f"LCD ON ERROR: {type(error).__name__}: {error}")
@@ -1290,20 +1509,20 @@ class HafApp(tk.Tk):
             self._set_power_transition_ui(False)
             return
 
-        if self._power_resume_mode in LIVE_MODES:
+        if self._power_resume_mode in ALL_DISPLAY_MODES:
             self.lhm_live_mode = self._power_resume_mode
             self.mode.set(self._power_resume_mode)
         self._lcd_transmission_paused.clear()
         if self.lhm_live_running and self.cycle_enabled.get():
             self._start_display_cycle()
-        self._update_lcd_power_state(*state)
+        self._update_lcd_power_state(wakefulness)
         self._set_power_transition_ui(False)
         if self.lhm_live_running:
             self.status.set("LCD ON complete; startup animation ended and live TX resumed")
         else:
             self.status.set("LCD ON complete; startup animation ended and the LCD is ready")
         self._append_activity(
-            f"LCD ON COMPLETE: wakefulness={state[0]}; restored_mode={self._power_resume_mode}; "
+            f"LCD ON COMPLETE: wakefulness={wakefulness}; restored_mode={self._power_resume_mode}; "
             f"TX={'resumed' if self.lhm_live_running else 'idle'}"
         )
 
@@ -1369,8 +1588,6 @@ class HafApp(tk.Tk):
             displayed = f"{value / 1000:.2f} GHz" if unit == "MHz" else f"{value} {unit}"
             self.last_expected_lcd = self._format_expected_frequency(value) if unit == "MHz" else str(value)
             self.status.set(f"ACK confirmed; LCD {selected} persisted at {displayed}")
-        except ConnectionError as exc:
-            self._lcd_connection_lost(str(exc))
         except Exception as exc:
             self.status.set(f"Apply failed: {exc}")
             messagebox.showerror("Apply failed", str(exc))
@@ -1386,8 +1603,23 @@ class HafApp(tk.Tk):
             self.settings.start_minimized = self.start_minimized.get()
             self.settings.auto_connect = self.auto_connect.get()
             self.settings.auto_start_lhm = self.auto_start_lhm.get()
-            self.settings.diagnostic_logging = self.diagnostic_logging.get()
             self.settings.minimize_to_tray = self.minimize_to_tray.get() and tray_available()
+            self.settings.logo_text = AppSettings._clean_logo_text(self.logo_text_var.get())
+            # store only ranges that differ from stock, so future stock changes still apply
+            self.settings.ring_ranges = {
+                m: r for m, r in AppSettings._clean_ring_ranges(self._ring_live).items()
+                if (r["lower"], r["upper"]) != DEFAULT_RING_RANGES[int(m)]
+            }
+            self.settings.sync_clock = self.sync_clock_var.get()
+            self.settings.adb_path = self.adb_path_var.get().strip()
+            self.settings.hwinfo_url = self.hwinfo_url_var.get().strip()
+            haf_device.ADB_PATH_OVERRIDE = self.settings.adb_path
+            hwinfo_sensors.URL_OVERRIDE = self.settings.hwinfo_url
+            self.settings.colors = AppSettings._clean_colors(self._colors_live)
+            if self.theme_var.get() != self.settings.theme:
+                self.settings.theme = self.theme_var.get()
+                self._configure_styles(self.settings.theme)
+                theme.style_text(self.log_text, self.palette)
             if self.settings.minimize_to_tray:
                 self._ensure_tray()
             elif self._tray is not None:
@@ -1406,6 +1638,8 @@ class HafApp(tk.Tk):
                 f"auto_connect={self.settings.auto_connect} auto_lhm={self.settings.auto_start_lhm}"
             )
             self.status.set("Preferences saved")
+            self.save_button.configure(text="Saved ✓")
+            self.after(2500, lambda: self.save_button.configure(text="Save preferences"))
             # Saving an enabled auto-start option while already connected should
             # do what the label says immediately; it should not require another
             # application restart or disconnect/reconnect cycle.
@@ -1416,29 +1650,12 @@ class HafApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("Could not save preferences", str(exc))
 
-    def _apply_diagnostic_logging(self) -> None:
-        enabled = self.diagnostic_logging.get()
-        self.device.log.set_enabled(enabled)
-        if self._log_expiry_id is not None:
-            self.after_cancel(self._log_expiry_id)
-            self._log_expiry_id = None
-        if enabled:
-            self._expire_diagnostic_logs()
-            self._append_activity(f"Diagnostic logging enabled: {self.log_path.name}")
-        else:
-            self._append_activity("Diagnostic logging disabled")
-
-    def _expire_diagnostic_logs(self) -> None:
-        try:
-            delay = self.device.log.expire()
-        except OSError as exc:
-            self._append_activity(f"Could not expire diagnostic logs: {exc}")
-            delay = 60
-        self._log_expiry_id = self.after(max(1, math.ceil(delay * 1000)), self._expire_diagnostic_logs)
-
     def _clean_old_logs(self) -> None:
         """Preview exact retention targets and require confirmation to delete."""
-        candidates = cleanup_candidates(self.log_path.parent, protected=(self.log_path,))
+        protected = [self.log_path]
+        if self._lhm_stream is not None:
+            protected.extend((self._lhm_stream.output_path, self._lhm_stream.stop_path))
+        candidates = cleanup_candidates(DATA_DIR / "logs",protected=tuple(protected))
         total_bytes = sum(path.stat().st_size for path in candidates if path.exists())
         if not candidates:
             messagebox.showinfo("Diagnostic logs", "No old logs exceed the retention limits.")
@@ -1447,7 +1664,7 @@ class HafApp(tk.Tk):
         if not messagebox.askyesno(
             "Clean old diagnostic logs?",
             f"Remove {len(candidates)} old workspace-local log files ({size_mb:.1f} MiB)?\n\n"
-            "The current session file is excluded. This cannot be undone.",
+            "The current session and active helper files are excluded. This cannot be undone.",
         ):
             self._append_activity("LOG CLEANUP canceled by user")
             return
@@ -1466,15 +1683,15 @@ class HafApp(tk.Tk):
             self._append_activity("Startup launch minimized")
         if self.settings.auto_connect:
             # Connection remains fixed to the known HAF serial. If it is still
-            # booting, the normal error is logged and no other device is tried.
-            self._connect()
+            # booting, it is retried quietly; no other device is ever tried.
+            self._auto_connect_retry()
 
     def _ensure_tray(self) -> bool:
         if self._tray is not None:
             return True
         if not tray_available():
             return False
-        icon_path = Path(__file__).parent / "haf_iris.ico"
+        icon_path = RESOURCE_DIR / "haf_iris.ico"
         self._tray = TrayController(
             icon_path,
             show=lambda: self.after(0, self._restore_window),
@@ -1509,8 +1726,6 @@ class HafApp(tk.Tk):
 
     def _exit_application(self) -> None:
         self._exiting = True
-        if self._log_expiry_id is not None:
-            self.after_cancel(self._log_expiry_id)
         if self._connection_check_id is not None:
             self.after_cancel(self._connection_check_id)
             self._connection_check_id = None
@@ -1525,5 +1740,41 @@ class HafApp(tk.Tk):
         self.destroy()
 
 
+def _startup_trace(text: str) -> None:
+    """pythonw has no console: leave a trace so a silent start/crash at logon can be diagnosed."""
+    try:
+        log_dir = DATA_DIR / "logs"
+        log_dir.mkdir(exist_ok=True)
+        with open(log_dir / "startup_trace.log", "a", encoding="utf-8") as handle:
+            handle.write(f"{datetime.now().isoformat()} pid={os.getpid()} {text}\n")
+    except OSError:
+        pass
+
+
+def _single_instance() -> bool:
+    """True if this is the only panel for this Windows session (so Run key and task can coexist)."""
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, "Local\\Haf700EvoIrisPanel")
+        _single_instance.handle = handle  # keep it alive for the process lifetime
+        return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return True
+
+
 if __name__ == "__main__":
-    HafApp().mainloop()
+    _startup_trace(f"launch argv={sys.argv[1:]}")
+    if not _single_instance():
+        _startup_trace("another panel instance is already running - exiting")
+        sys.exit(0)
+    try:
+        HafApp().mainloop()
+        _startup_trace("mainloop ended normally")
+    except BaseException:
+        import traceback
+
+        _startup_trace("CRASH\n" + traceback.format_exc())
+        raise

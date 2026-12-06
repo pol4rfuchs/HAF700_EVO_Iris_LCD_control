@@ -18,6 +18,8 @@ def command_for(app_path: Path) -> str:
     # pythonw keeps a console window from flashing at logon. During source-tree
     # development the exact interpreter path is recorded so Windows does not
     # accidentally select a different Python installation later.
+    if getattr(sys, "frozen", False):   # packaged .exe: the program itself is the command
+        return f'"{Path(sys.executable).resolve()}" --startup'
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     executable = pythonw if pythonw.exists() else Path(sys.executable)
     return f'"{executable}" "{app_path.resolve()}" --startup'

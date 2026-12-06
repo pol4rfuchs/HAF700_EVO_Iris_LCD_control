@@ -1,0 +1,15 @@
+{
+  "source_url": "http://127.0.0.1:60000/json.json",
+  "interval": 2.0,
+  "map": {
+    "1": [{"contains": "Core 0 Takt"}],
+    "2": [{"label": "GPU-Takt"}],
+    "3": [{"label": "CPU (Tctl/Tdie)"}],
+    "4": [{"label": "GPU-Temperatur"}],
+    "5": [{"label": "Gesamte CPU-Auslastung"}],
+    "6": [{"label": "GPU Kernlast"}],
+    "7": [{"label": "Auslastung des physikalischen Speichers"}],
+    "8": [{"label": "CPU1"}],
+    "9": [{"label": "Gehäuse4"}]
+  }
+}
