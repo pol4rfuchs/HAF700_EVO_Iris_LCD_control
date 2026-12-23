@@ -835,6 +835,7 @@ class HafApp(tk.Tk):
         stream = self._lhm_stream
         previous_cpu_ms: float | None = None
         previous_sample_time: datetime | None = None
+        missing_frequency = 0
         try:
             if stream is None:
                 raise RuntimeError("LHM frequency stream was not initialized")
@@ -859,6 +860,22 @@ class HafApp(tk.Tk):
                     # timer. Reading the string here makes the next complete
                     # snapshot the atomic boundary between two LCD modes.
                     live_mode = self.lhm_live_mode
+                    # A missing CPU frequency (e.g. HWiNFO still starting after
+                    # boot) skips this one frame instead of ending live updates.
+                    if weighted_clock is None:
+                        missing_frequency += 1
+                        if live_mode == FREQUENCY_MODE:
+                            if missing_frequency in (1, 3) or missing_frequency % 30 == 0:
+                                detail = f"CPU frequency unavailable, consecutive={missing_frequency}; frame skipped"
+                                self.after(0, self._append_activity, f"LHM WARNING: {detail}")
+                                self.device.log.write("lhm_frequency_unavailable", detail=detail)
+                            self.after(0, self._update_dashboard_from_sample, sample)
+                            continue
+                    elif missing_frequency:
+                        detail = f"CPU frequency is back after {missing_frequency} missing sample(s)"
+                        self.after(0, self._append_activity, f"LHM RECOVERED: {detail}")
+                        self.device.log.write("lhm_frequency_recovered", detail=detail)
+                        missing_frequency = 0
                     if live_mode == FREQUENCY_MODE:
                         value = select_load_weighted_frequency(sample)
                         if not MIN_MHZ <= value <= MAX_MHZ:

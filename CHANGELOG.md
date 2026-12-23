@@ -3,6 +3,10 @@
 This fork starts from upstream
 [DeDaMrAzR/HAF700_EVO_Iris_LCD_control](https://github.com/DeDaMrAzR/HAF700_EVO_Iris_LCD_control) **v0.0.3**.
 
+## Unreleased
+
+- Fixed: a temporarily missing CPU frequency no longer ends live updates; the frame is skipped and retried (same problem upstream fixed in v0.0.6).
+
 ## 0.1.0
 
 Changes relative to upstream v0.0.3:
